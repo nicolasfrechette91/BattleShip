@@ -48,7 +48,15 @@
                     FIVE-FIELD key in a burst, so a burst that comes back to the same five-field key after the platform changed direction
                     reports nothing for it, and that state is never keyed here. A new height bucket is a first visit (it gets its
                     direction), and another burst reaching the bucket while the platform moves the other way gets its own key.
-    continuation    (owner 2026-11-16, replaces F3) at every 120-word boundary a burst continues while the episode is live (the worker
+    equal weights   (owner 2026-11-30, order_select_v8; --equal-level-weights sep|grp, default off = the 0.4 / 0.3 / 0.2 / 0.1 level draw
+                    exactly) the exploitation level draw gives every key with an active cell the same weight, with no limit to the deepest
+                    four: "sep" counts each of the levels >= K as a level (a draw there takes that level's fewest-dispatches cell, scope
+                    "level"), "grp" counts the >= K group as one level (its draw unchanged). --equal-weights-level0-out (needs the option,
+                    default off): level 0 is not a key, its cells get breadth draws only; with level 0 the only level with an active cell,
+                    an exploitation draw falls back to breadth (gap G2). Breadth, the rotation, run 3's cell draw and retirement are
+                    unchanged (order_select). The plan and the summary record the rule (equal_level_weights); the run refuses a value that
+                    differs from the plan's (the parameters).
+    continuation   (owner 2026-11-16, replaces F3) at every 120-word boundary a burst continues while the episode is live (the worker
                     asks only then) and the state at the boundary is inside the arrival rule, up to max_segments x 120 = 720 words. D's
                     jobs carry a boundary window of one segment (the arm's window = segment_words), so each boundary question holds all
                     the reaches of its segment; the main process follows the job's mask through them (a break is always a first visit
@@ -1010,7 +1018,26 @@ def build_plan(lab_root: Path, frontier_dir: Path, out: Path, dp: osel.OrderPara
         plan["hitter_record"] = hitter_plan_record()
     if resume_child:                                     # owner 2026-11-21: only with the option, so the plan with it off is c74e042's
         plan["resume_child"] = resume_child_plan_record()
+    if dp.equal_level_weights is not None:               # owner 2026-11-30 (v8): only with the option, so the plan with it off is 98f3a0f's
+        plan["equal_level_weights"] = equal_weights_plan_record(dp)
     return plan
+
+
+def equal_weights_plan_record(dp: osel.OrderParams) -> Dict[str, Any]:
+    """The equal level weights' record (owner 2026-11-30, order_select_v8), in the plan and the summary only when the option is on."""
+    k = dp.open_line_from
+    keys = ("every level is its own key" if dp.equal_level_weights == "sep" or k is None
+            else f"the levels >= {k} are one key (the draw group), every level below {k} its own key")
+    inside = ("" if k is None else (f"; a draw at a level >= {k} takes that level's active cell with the fewest dispatches (then the earlier tick, then "
+                                    "the cell id): scope 'level'" if dp.equal_level_weights == "sep" else
+                                    f"; a draw of the group takes its active cell with the fewest dispatches over the levels >= {k} (ties deeper level, "
+                                    "earlier tick, cell id): scope 'group'"))
+    l0 = ("level 0 is not a key: its cells get breadth draws only; with level 0 the only level with an active cell, an exploitation draw falls "
+          "back to breadth (gap G2, recorded as fallback_breadth with fallback_level0_out)" if dp.equal_weights_level0_out else "level 0 is a key like any other")
+    return {"contract": osel.SELECT_CONTRACT, "variant": dp.equal_level_weights, "level0_out": bool(dp.equal_weights_level0_out),
+            "rule": (f"the exploitation level draw gives every key with an active cell the weight 1 / (the number of such keys), with no limit to the "
+                     f"deepest four; {keys}{inside}; {l0}; the breadth share, the rotation and run 3's cell draw below the group, and retirement "
+                     "are unchanged; the level_weights parameter is not used by the level draw")}
 
 
 def plan_and_write(lab_root: Path, frontier_dir: Path, out: Path, dp: osel.OrderParams, ep: C.Params3, *, code: Optional[str] = None,
@@ -1885,6 +1912,11 @@ class OrderEngine(C.Run3Engine):
                     mf[f"{int(c.level)}|{DIR_DOWN if int(c.key[4]) >= DIR_FLOOR_OFFSET[DIR_DOWN] else DIR_UP}"] += 1
             s["order"]["floor_direction_key"] = {"definition": self.dir_plan, "cells_by_level_direction": {k: int(mf[k]) for k in sorted(mf)},
                                                  "inherited_at_plan": (self.resume_plan or {}).get("floor_direction_cells")}
+        if self.dp.equal_level_weights is not None:         # owner 2026-11-30 (v8): only with the equal level weights (report-only counts)
+            st = sel.dstat if sel is not None else Counter()
+            s["order"]["equal_level_weights"] = dict(equal_weights_plan_record(self.dp), level_fewest_draws=int(st.get("level_fewest_draws", 0)),
+                                                     group_draws=int(st.get("group_draws", 0)),
+                                                     fallback_breadth_level0_out=int(st.get("fallback_breadth_level0_out", 0)))
         return s
 
     def build_scoreboard(self, s: Mapping[str, Any]) -> Dict[str, Any]:
@@ -2185,6 +2217,11 @@ def report_md(s: Mapping[str, Any]) -> str:
                   f"- reaches not kept by the bound: {rb.get('reaches_not_kept_total')}; per level {json.dumps(rb.get('reaches_not_kept'))}",
                   f"- inherited cells made undrawable at the open {json.dumps(rb.get('inherited_undrawable_at_open'))} (plan: "
                   f"{json.dumps(kr.get('record_bound_inherited_undrawable'))}); undrawable at the close {json.dumps(rb.get('undrawable_cells_now'))}"]
+    ew = o.get("equal_level_weights")
+    if ew:
+        lines += ["", "## Equal level weights (owner 2026-11-30)", "", f"- variant {ew.get('variant')}, level 0 out {ew.get('level0_out')}: {ew.get('rule')}",
+                  f"- one-level fewest draws {ew.get('level_fewest_draws')}, group draws {ew.get('group_draws')}, breadth fallbacks with level 0 "
+                  f"alone and out {ew.get('fallback_breadth_level0_out')}"]
     fd = o.get("floor_direction_key")
     if fd:
         d_ = fd.get("definition") or {}
@@ -2225,7 +2262,9 @@ def order_params_from_args(a: argparse.Namespace) -> osel.OrderParams:
     p = osel.OrderParams(goal=a.goal, slack=a.slack, level_weights=lw, breadth_share=a.breadth_share, retire_after=a.retire_after,
                          open_line_from=a.open_line_from, fall_cut_y=getattr(a, "fall_cut_y", None),
                          fall_cut_spare_one_live=bool(getattr(a, "fall_cut_spare_one_live", False)), record_bound=getattr(a, "record_bound", None),
-                         floor_direction_key=bool(getattr(a, "floor_direction_key", False)))
+                         floor_direction_key=bool(getattr(a, "floor_direction_key", False)),
+                         equal_level_weights=getattr(a, "equal_level_weights", None),
+                         equal_weights_level0_out=bool(getattr(a, "equal_weights_level0_out", False)))
     p.check()
     return p
 
@@ -2246,6 +2285,8 @@ def run_command(lab: Path, frontier: Path, out: Path, a: argparse.Namespace) -> 
             + (" --fall-cut-spare-one-live" if getattr(a, "fall_cut_spare_one_live", False) else "")
             + (f" --record-bound {a.record_bound}" if getattr(a, "record_bound", None) is not None else "")
             + (" --floor-direction-key" if getattr(a, "floor_direction_key", False) else "")
+            + (f" --equal-level-weights {a.equal_level_weights}" if getattr(a, "equal_level_weights", None) is not None else "")
+            + (" --equal-weights-level0-out" if getattr(a, "equal_weights_level0_out", False) else "")
             + (" --hitter-record" if getattr(a, "hitter_record", False) else "")
             + (" --resume-child" if getattr(a, "resume_child", False) else "")
             + "".join(f" --resume-from {Path(d).as_posix()}" for d in (a.resume_from or [])))
@@ -2280,6 +2321,8 @@ def cmd_plan(lab: Path, frontier: Path, out: Path, a: argparse.Namespace) -> int
     if P["keep_rule"].get("floor_direction_key") is not None:
         print("floor-direction key (owner 2026-11-20):", json.dumps({k: v for k, v in P["keep_rule"]["floor_direction_key"].items() if k != "source"}),
               "| inherited moving-floor cells per level|direction:", json.dumps((P["resume"] or {}).get("floor_direction_cells")))
+    if P.get("equal_level_weights"):
+        print("equal level weights (owner 2026-11-30):", P["equal_level_weights"]["rule"])
     if P["resume"]:
         rz = P["resume"]
         print("resume:", json.dumps({"folders": [f["dir"] for f in rz["folders"]], "counts": rz["counts"], "dropped_rule_reasons": rz["dropped_rule_reasons"],
@@ -2388,6 +2431,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                          "cell key (floor field + 1000 up / + 2000 down), at every level; inherited cells are re-keyed at the resume; applied in "
                          "the main process only (a same-burst revisit of a five-field key after the platform turned is not reported by the "
                          "frozen worker); default off (today's keys); plan and run take the same flag")
+    ap.add_argument("--equal-level-weights", choices=osel.EQUAL_WEIGHT_RULES, default=None,
+                    help="owner 2026-11-30: the exploitation level draw gives every level with an active cell the same weight (no limit to the "
+                         "deepest four): 'sep' counts each of the levels >= K as a level (a draw there takes the fewest-dispatches cell of that "
+                         "level), 'grp' counts the >= K group as one level (drawn as today); the breadth draw, the rotation, run 3's cell draw "
+                         "and retirement unchanged; default off (0.4/0.3/0.2/0.1 deepest first); plan and run take the same value")
+    ap.add_argument("--equal-weights-level0-out", action="store_true",
+                    help="owner 2026-11-30, needs --equal-level-weights: level 0 is left out of the equal weights (its cells get breadth draws "
+                         "only; with level 0 the only level with an active cell, an exploitation draw falls back to breadth); default off (level "
+                         "0 counts like any other level); plan and run take the same flag")
     ap.add_argument("--hitter-record", action="store_true",
                     help="owner 2026-11-19, report-only: D's search workers run with SSB64_RL_ENTITY=1 (tools/frs/order_worker.py) and every "
                          "break_record entry gains the hitter fields (mario / projectile with its serial, owner and first tick / unseen / "

@@ -53,6 +53,16 @@
                     at its first boundary whose state is at a level >= K at a tick >= B (`continues`). Clears and claims are unchanged
                     (a clear's reach is level 10, never kept; the claim comes from the job's outcome). Report-only readout: the reaches
                     the bound did not keep, per level (BoundReaches).
+    equal weights   (owner 2026-11-30, order_select_v8; option equal_level_weights, default None = off = the weights above exactly) the
+                    exploitation level draw gives every draw key with an active cell the same weight, 1 / (the number of such keys), with no
+                    limit to the deepest four: "sep" makes every level its own key, so with the open line each of the levels >= K counts as
+                    a level and a draw at such a level takes the fewest-dispatches cell of that level only (the group's order inside one
+                    level: fewest, then the earlier tick, then the cell id; the draw record says scope "level"); "grp" keeps the levels
+                    >= K as one key (the group, drawn as above). Without the open line both give every level its own key. Option
+                    equal_weights_level0_out (owner 2026-11-30; needs equal_level_weights, default False): level 0 is not a key in the
+                    equal weights, so its cells get breadth draws only; when level 0 is the only level with an active cell, an
+                    exploitation draw falls back to breadth, recorded as gap G2's (owner 2026-11-30). Breadth, the group's own order, the
+                    rotation, the anchor and rank draws and retirement are unchanged.
     budget counts   exploitation draws only, counted when the dispatch is selected (D-Q3); with the open line, not the group's
                     draws at levels >= K (no rotation there). A unit (set or order) is in the rotation
                     while it has an active cell. A unit entering it starts at max(its count, the minimum over its siblings in the
@@ -87,7 +97,7 @@ from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Seque
 
 import run3_select as rs
 
-SELECT_CONTRACT = "order_select_v7"                 # v2 (owner 2026-11-16): the arrival rule; v1 kept a state only if its tick <= line(L);
+SELECT_CONTRACT = "order_select_v8"                 # v2 (owner 2026-11-16): the arrival rule; v1 kept a state only if its tick <= line(L);
                                                      # v3 (owner 2026-11-16): a milestone's L-th break must happen in one of the night's bursts
                                                      # v4 (owner 2026-11-18): the open line from level K and the fewest-dispatches cell draw at
                                                      # levels >= K, both behind open_line_from (default None: v3's behaviour exactly)
@@ -99,6 +109,10 @@ SELECT_CONTRACT = "order_select_v7"                 # v2 (owner 2026-11-16): the
                                                      # cut's one-live-target exemption (fall_cut_spare_one_live) and the moving-floor
                                                      # direction in the cell key (floor_direction_key, applied by order_search); each
                                                      # default off, so with all three off a night decides as v6
+                                                     # v8 (owner 2026-11-30): equal level weights, "sep" (levels >= K each a key) or "grp"
+                                                     # (the group one key) (equal_level_weights), and level 0 out of them
+                                                     # (equal_weights_level0_out); both default off, so with both off a night decides as v7
+EQUAL_WEIGHT_RULES = ("sep", "grp")                  # owner 2026-11-30: the equal level weights' two variants
 REJECT_REASONS = ("late_arrival", "window_passed")
 GROUNDED = "G"                                       # the cell key's grounded resource class (rl/m8_rd_cells.RES_GROUNDED; order_search checks)
 TARGETS_TOTAL = 10
@@ -138,6 +152,8 @@ class OrderParams:
     fall_cut_spare_one_live: bool = False            # owner 2026-11-20: the cut spares a state with one live target (needs Y); False = off
     record_bound: Optional[int] = None               # owner 2026-11-20: B, the record bound at levels >= K (needs K); None = off
     floor_direction_key: bool = False                # owner 2026-11-20: the moving floor's direction in the cell key (order_search); False = off
+    equal_level_weights: Optional[str] = None        # owner 2026-11-30: "sep" / "grp", equal weight per draw key; None = off (level_weights)
+    equal_weights_level0_out: bool = False           # owner 2026-11-30: level 0 out of the equal weights (needs equal_level_weights); False = off
 
     def check(self) -> None:
         if not _is_int(self.goal) or not _is_int(self.slack):
@@ -180,10 +196,17 @@ class OrderParams:
                 raise OrderParamsError("refused: the record bound applies at levels >= K, the open line's level: it needs open_line_from")
         if not isinstance(self.floor_direction_key, bool):
             raise OrderParamsError(f"refused: the floor-direction key is on or off ({self.floor_direction_key!r})")
+        e = self.equal_level_weights
+        if e is not None and (not isinstance(e, str) or e not in EQUAL_WEIGHT_RULES):
+            raise OrderParamsError(f"refused: the equal level weights are one of {EQUAL_WEIGHT_RULES} or off ({e!r})")
+        if not isinstance(self.equal_weights_level0_out, bool):
+            raise OrderParamsError(f"refused: leaving level 0 out of the equal weights is on or off ({self.equal_weights_level0_out!r})")
+        if self.equal_weights_level0_out and e is None:
+            raise OrderParamsError("refused: leaving level 0 out applies to the equal level weights: it needs equal_level_weights")
 
     def as_record(self) -> Dict[str, Any]:
-        """The parameters as JSON; the open line, the fall cut and the v7 options appear only when set, so with them off the record (and
-        the plan's) is v3's."""
+        """The parameters as JSON; the open line, the fall cut and the v7 and v8 options appear only when set, so with them off the record
+        (and the plan's) is v3's."""
         d = asdict(self)
         d["level_weights"] = list(self.level_weights)
         if self.open_line_from is None:
@@ -192,11 +215,12 @@ class OrderParams:
             d.pop("fall_cut_y")
         else:
             d["fall_cut_y"] = float(self.fall_cut_y)
-        for name in ("fall_cut_spare_one_live", "floor_direction_key"):
+        for name in ("fall_cut_spare_one_live", "floor_direction_key", "equal_weights_level0_out"):
             if not d[name]:
                 d.pop(name)
-        if self.record_bound is None:
-            d.pop("record_bound")
+        for name in ("record_bound", "equal_level_weights"):
+            if d[name] is None:
+                d.pop(name)
         return d
 
 
@@ -602,6 +626,13 @@ def level_draw_weights(levels: Iterable[int], weights: Sequence[float]) -> Dict[
     return {lv: w / tot for lv, w in raw.items()} if tot > 0 else {}
 
 
+def equal_draw_weights(keys: Iterable[int], level0_out: bool = False) -> Dict[int, float]:
+    """v8 (owner 2026-11-30): every draw key present gets the same weight, 1 / (the number of keys); with level0_out, key 0 is not one of
+    them (level 0 then gets breadth draws only). Empty when no key remains (the caller falls back to breadth, gap G2)."""
+    ks = sorted({int(k) for k in keys if not (level0_out and int(k) == 0)})
+    return {k: 1.0 / len(ks) for k in ks} if ks else {}
+
+
 def run3_view(p: OrderParams) -> SimpleNamespace:
     """The fields tools/frs/run3_select.Run3Selector reads. Its cell draw inside an order takes D's values (run 3's, unchanged). Run 3's
     group shares, demotion and triggers are not used by D (section 3.4, D-Q4, D-Q5): their values only satisfy the constructor."""
@@ -714,14 +745,20 @@ class OrderSelector(rs.Run3Selector):
 
     def draw_key(self, level: int) -> int:
         """The level draw's key of a level: the level itself, or K for every level >= K with the open line (v6: the levels >= K are one
-        draw group, standing where level K stands)."""
+        draw group, standing where level K stands); v8 "sep": the level itself at every level (each level >= K counts as a level)."""
         k = self.pace.open_from
-        return int(level) if k is None or int(level) < k else int(k)
+        if k is None or int(level) < k or self.dp.equal_level_weights == "sep":
+            return int(level)
+        return int(k)
 
     def level_weights(self, levels: Sequence[int]) -> Dict[int, float]:
         """Gap D's weights by rank among the draw keys present (v6: with the open line, the group is the key K, so it takes the weight the
-        deepest level takes and the levels below K take theirs as if K were the deepest level); off: one key per level, as before."""
-        return level_draw_weights([self.draw_key(lv) for lv in levels], self.dp.level_weights)
+        deepest level takes and the levels below K take theirs as if K were the deepest level); off: one key per level, as before. v8
+        (owner 2026-11-30): with the equal level weights, every key present gets 1 / (the number of keys), level 0 left out when asked."""
+        keys = [self.draw_key(lv) for lv in levels]
+        if self.dp.equal_level_weights is None:
+            return level_draw_weights(keys, self.dp.level_weights)
+        return equal_draw_weights(keys, self.dp.equal_weights_level0_out)
 
     def _ensure_window(self, g: GKey) -> None:
         """Run 3's group-share window is replaced by the least-count budget (section 3.4): an empty window, so run 3's ingest bookkeeping
@@ -813,16 +850,19 @@ class OrderSelector(rs.Run3Selector):
         if u < self.dp.breadth_share:
             return self._breadth_d(rng)                # None only with no eligible cell at all (then no active cell either)
         lv_sets = self.rotation_levels()
-        if not lv_sets:                                # gap G2: no active cell; retired cells may remain for breadth
-            pick = self._breadth_d(rng)
+        lw = self.level_weights(list(lv_sets)) if lv_sets else {}
+        if not lw:                                     # gap G2: no active cell; retired cells may remain for breadth. v8 (owner 2026-11-30):
+            pick = self._breadth_d(rng)                # also no key, level 0 alone and left out of the equal weights
             if pick is not None:
                 pick[1]["fallback_breadth"] = True
                 self.dstat["fallback_breadth"] += 1
+                if lv_sets:
+                    pick[1]["fallback_level0_out"] = True
+                    self.dstat["fallback_breadth_level0_out"] += 1
             return pick
-        return self._exploit_d(rng, lv_sets)
+        return self._exploit_d(rng, lv_sets, lw)
 
-    def _exploit_d(self, rng: Any, lv_sets: Mapping[int, List[SKey]]) -> Tuple[Any, Dict[str, Any]]:
-        lw = self.level_weights(list(lv_sets))
+    def _exploit_d(self, rng: Any, lv_sets: Mapping[int, List[SKey]], lw: Mapping[int, float]) -> Tuple[Any, Dict[str, Any]]:
         levels = sorted(lw)
         total = sum(lw.values())
         r = rng.random() * total
@@ -838,15 +878,19 @@ class OrderSelector(rs.Run3Selector):
             # owner 2026-11-19 (v6; open line set to K): the draw group of every level >= K: its active cell with the fewest dispatches
             # (the breadth count: every stream, counted when selected) across every level, set and order of the group, ties to the deeper
             # level, then the earlier tick, then the cell id; no set or order rotation, no anchor or rank draw (v4 drew inside the
-            # rotation's order, v5 inside one level)
-            glevels = sorted(x for x in lv_sets if x >= k)
+            # rotation's order, v5 inside one level). v8 "sep" (owner 2026-11-30): the drawn level >= K is its own key, and the same order
+            # is taken over that level's active cells only (scope "level"; the deeper-level tie does not arise)
+            sep = self.dp.equal_level_weights == "sep"
+            glevels = [lv] if sep else sorted(x for x in lv_sets if x >= k)
             pool = [cid for x in glevels for s_ in lv_sets[x] for g_ in self.rot_by_set[s_] for cid in self.members(g_)]
             cid = min(pool, key=lambda x: (self.bcount.get(x, 0), -int(self.group[x][0]), self.tick_of[x], x))
             g = self.group[cid]
             mem = self.members(g)
-            draw = {"stream": "fewest", "scope": "group", "level": int(g[0]), "draw_group_from": k, "draw_group_levels": glevels,
+            draw = {"stream": "fewest", "scope": "level" if sep else "group", "level": int(g[0]), "draw_group_from": k, "draw_group_levels": glevels,
                     "p_level": round(lw[lv] / total, 5), "set": slabel(set_of(g)), "group": rs.glabel(g), "draw_group_active": len(pool),
                     "group_eligible": len(mem), "rank": mem.index(cid), "count": int(self.bcount.get(cid, 0)), "fallback": False}
+            if self.dp.equal_level_weights is not None:
+                draw["equal_keys"] = len(lw)           # v8: the number of draw keys sharing the exploitation weight equally
             return self.a.cells[cid], draw
         sets = lv_sets[lv]
         s = min(sets, key=lambda x: (self.set_count[x],) + self._set_first(x))
@@ -861,6 +905,8 @@ class OrderSelector(rs.Run3Selector):
         draw = {"stream": "rank", "level": lv, "p_level": round(lw[lv] / total, 5), "set": slabel(s), "set_count": int(self.set_count[s]),
                 "sets": len(sets), "group": rs.glabel(g), "order_count": int(self.order_count[g]), "orders": len(orders),
                 "group_eligible": len(mem), "anchors": len(anc), "anchor_p": round(p.anchor_share * wmax, 6), "fallback": False}
+        if self.dp.equal_level_weights is not None:
+            draw["equal_keys"] = len(lw)               # v8: the number of draw keys sharing the exploitation weight equally
         if anc and u3 < p.anchor_share * wmax:
             cid = min(anc, key=lambda x: (-self.anc[x]["w"], self.anc[x]["bursts"], self.tick_of[x], x))
             st = self.anc[cid]
@@ -912,10 +958,15 @@ class OrderSelector(rs.Run3Selector):
             g = info["group"]
             if not self.in_rotation(g):
                 raise RuntimeError(f"an exploitation draw from order {rs.glabel(g)}, which is not in the rotation")
-            if draw.get("scope") == "group":               # v6: a draw of the group of levels >= K: no set or order rotation there
+            if draw.get("scope") in ("group", "level"):    # v6: a draw of the group of levels >= K: no set or order rotation there
                 if self.pace.open_from is None or int(g[0]) < self.pace.open_from:
                     raise RuntimeError(f"a group draw at level {g[0]} without the open line from that level")
-                self.dstat["group_draws"] += 1
+                if draw["scope"] == "level":               # v8 "sep": one level >= K, its own key; no rotation there either
+                    if self.dp.equal_level_weights != "sep":
+                        raise RuntimeError(f"a one-level draw at level {g[0]} without the equal weights' 'sep' variant")
+                    self.dstat["level_fewest_draws"] += 1
+                else:
+                    self.dstat["group_draws"] += 1
             else:
                 self.order_count[g] += 1
                 self.set_count[set_of(g)] += 1
@@ -1025,7 +1076,10 @@ class OrderSelector(rs.Run3Selector):
             spreads = [max(oc) - min(oc) for oc in ([self.order_count[g] for g in self.rot_by_set[s]] for s in sets) if oc]
             first = min((self._set_first(s) for s in sets), default=None)
             if self.pace.open_from is not None and lv >= self.pace.open_from:
-                d["draw_group"] = True                     # v6: the weight below is the whole group's, shared by its levels
+                if self.dp.equal_level_weights == "sep":
+                    d["draw_level_fewest"] = True          # v8 "sep": its own key; the fewest draw over this level's cells
+                else:
+                    d["draw_group"] = True                 # v6: the weight below is the whole group's, shared by its levels
             dk = self.draw_key(lv)
             d.update({"line": self.pace.line(lv), "in_draw": dk in lw, "weight": round(lw.get(dk, 0.0), 6), "sets": len(sets),
                       "orders": sum(len(self.rot_by_set[s]) for s in sets),
