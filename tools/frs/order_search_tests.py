@@ -1132,7 +1132,7 @@ def unit_open_line_params() -> Dict[str, Any]:
     check("open_line_from" not in off.as_record() and on.as_record()["open_line_from"] == 7, "the record carries K only when set")
     check(osel.params_fingerprint(on) != osel.params_fingerprint(off) != osel.params_fingerprint(osel.OrderParams(open_line_from=6)),
           "K changes the fingerprint")
-    check(osel.SELECT_CONTRACT == "order_select_v7" and "fewest" in osel.STREAMS and "fewest" in osel.EXPLOIT_STREAMS, "contract v7, stream fewest")
+    check(osel.SELECT_CONTRACT == "order_select_v8" and "fewest" in osel.STREAMS and "fewest" in osel.EXPLOIT_STREAMS, "contract v8, stream fewest")
     return {"fingerprint_off": osel.params_fingerprint(off)[:16], "fingerprint_k7": osel.params_fingerprint(on)[:16]}
 
 
@@ -3021,6 +3021,253 @@ def e2e_e21_resume_child() -> Dict[str, Any]:
             "dispatches": len(_bursts(R1)), "cells_rows": len(R1["cells"])}
 
 
+# -- v8: the equal level weights (owner 2026-11-30) -----------------------------------------------------------------------------------------
+
+V8_KEYS = ("equal_level_weights", "equal_weights_level0_out")
+
+
+def unit_equal_weights_params() -> Dict[str, Any]:
+    """The v8 options (owner 2026-11-30): the variant is "sep", "grp" or off; level 0 out is on or off and needs the variant (refused alone);
+    the variant does not need the open line; off, neither is in the parameter record (v7's record) and the plan has no equal_level_weights
+    key; on, only the keys given are added, each setting changes the fingerprint, the plan states the rule and nothing else in it changes,
+    run refuses another setting; plan and run parse both flags and the printed run command carries them."""
+    import argparse
+
+    for bad in ({"equal_level_weights": "SEP"}, {"equal_level_weights": "both"}, {"equal_level_weights": 1}, {"equal_level_weights": ""},
+                {"equal_weights_level0_out": True}, {"equal_level_weights": "sep", "equal_weights_level0_out": 1},
+                {"open_line_from": 7, "equal_weights_level0_out": True}):
+        check(_refused(osel.OrderParams(**bad).check), f"refused: {bad}")
+    for ok in ({"equal_level_weights": "sep"}, {"equal_level_weights": "grp"}, {"equal_level_weights": "grp", "equal_weights_level0_out": True}):
+        osel.OrderParams(**ok).check()                   # owner 2026-11-30: allowed without the open line
+    base = {"slack": 200, "open_line_from": 7, "fall_cut_y": -2700.0, "fall_cut_spare_one_live": True, "record_bound": 900, "floor_direction_key": True}
+    off = osel.OrderParams(**base)
+    check(not set(V8_KEYS) & set(off.as_record()) and not set(V8_KEYS) & set(osel.OrderParams().as_record()), f"off: no v8 key {sorted(off.as_record())}")
+    ons = {(v, l0): osel.OrderParams(**dict(base, equal_level_weights=v, equal_weights_level0_out=l0)) for v in osel.EQUAL_WEIGHT_RULES for l0 in (False, True)}
+    for (v, l0), p in ons.items():
+        rec = p.as_record()
+        check(set(rec) - set(off.as_record()) == (set(V8_KEYS) if l0 else {"equal_level_weights"}) and rec["equal_level_weights"] == v
+              and rec.get("equal_weights_level0_out", False) is l0, f"on: only the keys given: {rec}")
+    fps = {osel.params_fingerprint(p) for p in ons.values()} | {osel.params_fingerprint(off)}
+    check(len(fps) == 5 and osel.SELECT_CONTRACT == "order_select_v8", "each setting changes the fingerprint; contract v8")
+    lab = tmpdir("order_v8_plan_")
+    try:
+        fr_dir = write_fake_frontier(lab, 3000)
+        on, grp = ons[("sep", True)], ons[("grp", False)]
+        PB = O.build_plan(lab, fr_dir, lab / "order_v7like", off, O.engine_params(off, rng_seed=3), code="test")
+        PA = O.build_plan(lab, fr_dir, lab / "order_v8sep", on, O.engine_params(on, rng_seed=3), code="test")
+        PG = O.build_plan(lab, fr_dir, lab / "order_v8grp", grp, O.engine_params(grp, rng_seed=3), code="test")
+        check("equal_level_weights" not in PB, "off: no equal_level_weights key in the plan")
+        ra, rg = PA["equal_level_weights"], PG["equal_level_weights"]
+        check(ra == O.equal_weights_plan_record(on) and ra["variant"] == "sep" and ra["level0_out"] is True and "scope 'level'" in ra["rule"]
+              and "breadth draws only" in ra["rule"] and ra["contract"] == "order_select_v8", f"sep: the plan states the rule: {ra}")
+        check(rg["variant"] == "grp" and rg["level0_out"] is False and "one key (the draw group)" in rg["rule"] and "like any other" in rg["rule"],
+              f"grp: the plan states the rule: {rg}")
+        strip = lambda P: {k: v for k, v in P.items() if k not in ("utc", "out", "params", "params_fingerprint", "equal_level_weights")}  # noqa: E731
+        check(strip(PB) == strip(PA) == strip(PG), "nothing else in the plan changes")
+        check(O.run_flag_problems(PA, on, O.engine_params(on, rng_seed=3), fr_dir) is None, "the same options run")
+        for other in (off, ons[("sep", False)], ons[("grp", True)]):
+            check("selection parameters differ" in (O.run_flag_problems(PA, other, O.engine_params(other, rng_seed=3), fr_dir) or ""), f"refused: {other.as_record()}")
+    finally:
+        cleanup(lab)
+    codes = []
+    for cmd in ("plan", "run"):
+        try:
+            O.main([cmd, "--frontier", "x", "--rng-seed", "1", "--equal-level-weights", "grp", "--equal-weights-level0-out", "--lab-root",
+                    str(tmpdir("order_v8_cli_") / "missing")])
+            raise AssertionError("main returned on a missing lab")
+        except SystemExit as exc:
+            codes.append(exc.code)
+    check(all(not isinstance(c_, int) for c_ in codes), f"both commands parse the flags (the refusal is the lab root's): {codes}")
+    a = argparse.Namespace(rng_seed=1, workers=3, max_ticks=10, max_wall_min=30.0, summary_every_s=60.0, max_cells=O.C.Params3.max_cells, max_dispatches=0,
+                           min_commit_free_mb=None, override_reason="", goal=480, slack=200, open_line_from=7, fall_cut_y=-2700.0, hitter_record=True,
+                           resume_from=[], fall_cut_spare_one_live=True, record_bound=900, floor_direction_key=True, level_weights="", breadth_share=0.2,
+                           retire_after=300, equal_level_weights="sep", equal_weights_level0_out=True)
+    cmd = O.run_command(Path("C:/lab"), Path("C:/lab/f"), Path("C:/lab/order_x"), a)
+    check(" --floor-direction-key --equal-level-weights sep --equal-weights-level0-out --hitter-record" in cmd, f"the run command: {cmd}")
+    check(O.order_params_from_args(a) == ons[("sep", True)], "the flags make the parameters")
+    return {"fingerprints": sorted(f[:12] for f in fps), "cmd_tail": cmd[-90:]}
+
+
+def _v8_static(deep: bool = True) -> Tuple[Static, Dict[int, List[FCell]]]:
+    """The tick-0 root (level 0), one cell at each of levels 1 to 6 inside the arrival rule, and with `deep` two level-7, two level-8 and one
+    level-9 cell past line(8) whose 7th break came at line(7) = 456 (default slack 120: kept and drawable with the open line from 7 only)."""
+    s = Static()
+    by: Dict[int, List[FCell]] = {0: [s.root]}
+    for order, t in (((0,), 100), ((0, 1), 150), ((0, 1, 2), 200), ((0, 1, 2, 3), 300), ((0, 1, 2, 3, 4), 350), ((0, 1, 2, 3, 4, 5), 400)):
+        by.setdefault(len(order), []).append(s.add(order, t))
+    if deep:
+        a = (0, 1, 2, 3, 4, 5, 9)
+        for order, t, bt in ((a, 610, B7), (a, 600, B7), (a + (6,), 720, B7 + (650,)), (a + (6,), 700, B7 + (650,)), (a + (6, 7), 800, B7 + (650, 750))):
+            c = s.add(order, t)
+            s.breaks[c.cid] = bt
+            by.setdefault(len(order), []).append(c)
+    return s, by
+
+
+def unit_equal_weights_draw() -> Dict[str, Any]:
+    """The equal level weights (owner 2026-11-30) on a hand-built archive with active cells at levels 0 to 9 and the open line from 7: "sep"
+    gives each of the ten levels 1/10 (levels 7, 8, 9 each a key), "grp" each of levels 0-6 and the group 1/8; with level 0 out, 1/9 and 1/7
+    and no exploitation draw at level 0; every draw records p_level = 1 / equal_keys; a "sep" draw at a level >= 7 takes that level's fewest
+    cell (then the earlier tick), scope "level", where "grp"'s group draw takes the deepest cell first, scope "group"; below 7 the rotation and
+    run 3's cell draw; draw shares follow the weights; no set or order count moves at levels >= 7 and within 1 holds; without the open line
+    both variants give each level its own key; level 0 alone and out falls back to breadth (recorded), level 0 alone and in is drawn by
+    exploitation; the option off is today's weights and records no equal_keys."""
+    exp = {("sep", False): {lv: 1 / 10 for lv in range(10)}, ("sep", True): {lv: 1 / 9 for lv in range(1, 10)},
+           ("grp", False): {lv: 1 / 8 for lv in range(8)}, ("grp", True): {lv: 1 / 7 for lv in range(1, 8)}}
+    out: Dict[str, Any] = {}
+    for (v, l0), want in exp.items():
+        s, by = _v8_static()
+        sel = s.selector(open_line_from=7, equal_level_weights=v, equal_weights_level0_out=l0)
+        check(set(sel.rotation_levels()) == set(range(10)), f"{v}: levels 0 to 9 active: {list(sel.rotation_levels())}")
+        w = sel.level_weights(list(sel.rotation_levels()))
+        check(set(w) == set(want) and all(abs(w[k] - want[k]) < 1e-12 for k in want), f"{v}, level 0 out {l0}: weights {w}")
+        keys = sorted(want)
+        for i, key in enumerate(keys):                   # one scripted exploitation draw per key (u = 0.5: not breadth; then the key's middle)
+            c, draw = sel.select(ScriptRng([0.5, (i + 0.5) / len(keys), 0.99, 0.0]))
+            check(abs(draw["p_level"] - round(1 / len(keys), 5)) < 1e-12 and draw["equal_keys"] == len(keys), f"{v} {l0} key {key}: {draw}")
+            if key >= 7 and v == "sep":
+                exp_c = min(by[key], key=lambda x: (sel.bcount.get(x.cid, 0), x.tick, x.cid))
+                check(draw["stream"] == "fewest" and draw["scope"] == "level" and draw["draw_group_levels"] == [key] and c.cid == exp_c.cid,
+                      f"sep: a level-{key} draw takes that level's fewest cell {exp_c.cid} (tick {exp_c.tick}): {c.cid} {draw}")
+            elif key >= 7:
+                check(draw["stream"] == "fewest" and draw["scope"] == "group" and draw["draw_group_levels"] == [7, 8, 9] and c.cid == by[9][0].cid,
+                      f"grp: the group's draw takes the deepest cell first: {c.cid} {draw}")
+            else:
+                check(draw["stream"] == "rank" and int(c.level) == key and c.cid == by[key][0].cid, f"{v}: a level-{key} draw in the rotation: {draw}")
+        sel2 = _v8_static()[0].selector(open_line_from=7, equal_level_weights=v, equal_weights_level0_out=l0, breadth_share=0.0, retire_after=10 ** 6)
+        rng = random.Random(5)
+        got: Counter = Counter()
+        N = 3000
+        for n in range(N):
+            c, draw, info = draw_once(sel2, rng, n)
+            got[sel2.draw_key(int(c.level))] += 1
+            take(sel2, info, n=n)
+        share = {k: got[k] / N for k in sorted(got)}
+        check(set(got) == set(want) and all(abs(share[k] - want[k]) < 0.03 for k in want), f"{v} {l0}: draw shares follow the weights: {share}")
+        hi = sum(n_ for k, n_ in got.items() if k >= 7)
+        own, other = ("level_fewest_draws", "group_draws") if v == "sep" else ("group_draws", "level_fewest_draws")
+        check(sel2.dstat[own] == hi and sel2.dstat[other] == 0 and not sel2.within_one_violations()
+              and all(n_ == 0 for x, n_ in sel2.set_count.items() if x[0] >= 7) and all(n_ == 0 for x, n_ in sel2.order_count.items() if x[0] >= 7),
+              f"{v}: {own} {sel2.dstat[own]} = {hi}; no set or order count at levels >= 7; within 1 holds")
+        out[v + ("_level0_out" if l0 else "")] = {str(k): round(x_, 3) for k, x_ in share.items()}
+    for v in osel.EQUAL_WEIGHT_RULES:                  # no open line: the deep cells are not eligible and every level is its own key
+        s3, _b3 = _v8_static()
+        sel3 = s3.selector(equal_level_weights=v)
+        w3 = sel3.level_weights(list(sel3.rotation_levels()))
+        check(set(sel3.rotation_levels()) == set(range(7)) and w3 == {lv: 1 / 7 for lv in range(7)}, f"{v} without the open line: {w3}")
+    s4 = Static()
+    sel4 = s4.selector(open_line_from=7, equal_level_weights="sep", equal_weights_level0_out=True)
+    c, draw = sel4.select(ScriptRng([0.5, 0.0]))
+    check(c.cid == s4.root.cid and draw["stream"] == "breadth" and draw.get("fallback_breadth") is True and draw.get("fallback_level0_out") is True
+          and sel4.dstat["fallback_breadth"] == 1 and sel4.dstat["fallback_breadth_level0_out"] == 1, f"level 0 alone and out: breadth (gap G2): {draw}")
+    s5 = Static()
+    c, draw = s5.selector(open_line_from=7, equal_level_weights="grp").select(ScriptRng([0.5, 0.0, 0.99, 0.0]))
+    check(c.cid == s5.root.cid and draw["stream"] == "rank" and draw["p_level"] == 1.0 and draw["equal_keys"] == 1 and "fallback_breadth" not in draw,
+          f"level 0 alone and in: exploitation: {draw}")
+    s6, _b6 = _v8_static()
+    sel6 = s6.selector(open_line_from=7)
+    c, draw = sel6.select(ScriptRng([0.5, 0.0, 0.99, 0.0]))
+    check(sel6.level_weights(list(sel6.rotation_levels())) == {7: 0.4, 6: 0.3, 5: 0.2, 4: 0.1} and "equal_keys" not in draw, f"off: today's weights: {draw}")
+    return {"shares": out}
+
+
+def _v8_order(**kw: Any) -> Dict[str, Any]:
+    """E13's options (open line from 7, slack 200, the fall cut at FAKE_CUT_Y) plus the v8 ones given."""
+    return dict({"slack": 200, "open_line_from": 7, "fall_cut_y": FAKE_CUT_Y}, **kw)
+
+
+def _v8_rows(r: Mapping[str, Any], variant: str, level0_out: bool, fresh: bool = True) -> Dict[str, Any]:
+    """The checks every equal-weights night meets: p_level = 1 / equal_keys on every exploitation draw; levels >= 7 drawn by fewest with the
+    variant's scope and pool; levels below 7 by the rotation's rank or anchor draw; level 0 never in an exploitation draw when it is out (and
+    breadth fallbacks recorded while it is alone: a `fresh` tick-0 night has some, a resumed night, whose level 0 is never alone, none), in
+    some when it is in; the records state the option and agree with the rows."""
+    rows = _bursts(r)
+    ex = [x for x in rows if x.get("stream") in osel.EXPLOIT_STREAMS]
+    check(ex and all(x["draw"].get("equal_keys") and abs(x["draw"]["p_level"] - round(1 / x["draw"]["equal_keys"], 5)) < 1e-12 for x in ex),
+          f"every exploitation draw: p_level = 1 / equal_keys ({len(ex)})")
+    deep = [x for x in ex if int(x["level"]) >= 7]
+    if variant == "sep":
+        check(deep and all(x["stream"] == "fewest" and x["draw"]["scope"] == "level" and x["draw"]["draw_group_levels"] == [int(x["level"])] for x in deep),
+              f"sep: every level-7+ draw is its level's fewest, scope level ({len(deep)})")
+    else:
+        check(deep and all(x["stream"] == "fewest" and x["draw"]["scope"] == "group" and min(x["draw"]["draw_group_levels"]) >= 7 for x in deep),
+              f"grp: every level-7+ draw is the group's ({len(deep)})")
+    check(all(x["stream"] in ("rank", "anchor") and "scope" not in x["draw"] for x in ex if int(x["level"]) < 7), "below 7: the rotation and run 3's cell draw")
+    l0x = [x for x in ex if int(x["level"]) == 0]
+    fb = [x for x in rows if (x.get("draw") or {}).get("fallback_level0_out")]
+    if level0_out:
+        check(not l0x and bool(fb) is fresh and all(x["stream"] == "breadth" and x["draw"].get("fallback_breadth") is True for x in fb),
+              f"level 0 out: no exploitation draw at level 0; {len(fb)} breadth fallbacks while it is alone (fresh night {fresh})")
+    else:
+        check(l0x and not fb, f"level 0 in: {len(l0x)} exploitation draws at level 0, no fallback")
+    o = r["summary"]["order"]
+    ew = o["equal_level_weights"]
+    own = "level_fewest_draws" if variant == "sep" else "group_draws"
+    check(ew["variant"] == variant and ew["level0_out"] is level0_out and ew[own] == len(deep)
+          and ew["level_fewest_draws" if variant == "grp" else "group_draws"] == 0 and ew["fallback_breadth_level0_out"] == len(fb)
+          and r["config"]["order_params"]["equal_level_weights"] == variant and r["config"]["order_params"].get("equal_weights_level0_out", False) is level0_out
+          and "## Equal level weights" in r["report"] and o["selection"]["within_one_violations"] == [], f"the records: {ew}")
+    flag = "draw_level_fewest" if variant == "sep" else "draw_group"
+    lv = o["selection"]["levels"]
+    check(all(lv[k].get(flag) is True for k in lv if int(k) >= 7) and (lv["0"]["in_draw"] is not level0_out), f"the level readout: {flag}, level 0 {lv['0']}")
+    return {"exploit": len(ex), "deep": len(deep), "level0_exploit": len(l0x), "fallbacks": len(fb), "levels": dict(Counter(int(x["level"]) for x in ex))}
+
+
+def e2e_e22_equal_sep() -> Dict[str, Any]:
+    """"sep" with level 0 out (owner 2026-11-30) on the fake game: E13's night (same seed) with the option: a clean night; every exploitation
+    draw shares the weight equally among its keys; each level >= 7 is drawn alone by its fewest cell; level 0 only by breadth, the first
+    draws (the root alone) falling back to breadth; the records state it; the option-off night of the same seed draws differently."""
+    b = dbench()
+    A = b.run("v8_sep0", order=_v8_order(equal_level_weights="sep", equal_weights_level0_out=True), engine=dict(E_ENGINE, max_dispatches=240, rng_seed=11),
+              port_base=37000)
+    _clean(A, 240)
+    info = _v8_rows(A, "sep", True)
+    C7 = _cut7(b)
+    check([x.get("draw") for x in _bursts(C7)] != [x.get("draw") for x in _bursts(A)] and not any("equal_keys" in (x.get("draw") or {}) for x in _bursts(C7)),
+          "the option-off night (E13) draws by today's weights")
+    return info
+
+
+def e2e_e23_equal_grp() -> Dict[str, Any]:
+    """"grp" with level 0 in (owner 2026-11-30) on the fake game: E13's night with the option: a clean night; every exploitation draw shares
+    the weight equally among its keys, the group of levels >= 7 being one key drawn as before (fewest over the group, scope group); level 0
+    is drawn by exploitation (the root alone at the start); the records state it."""
+    b = dbench()
+    A = b.run("v8_grp", order=_v8_order(equal_level_weights="grp"), engine=dict(E_ENGINE, max_dispatches=240, rng_seed=11), port_base=40000)
+    _clean(A, 240)
+    return _v8_rows(A, "grp", False)
+
+
+def e2e_e24_equal_resume_child() -> Dict[str, Any]:
+    """A resumed night with the equal weights ("sep", level 0 out) and --resume-child opens the identical state: on E11's folder, with and
+    without the child, the same same-seed decisions, cells, deep reaches and resume record (but the child's); and the open's inherited state
+    (the plan's and the open's resume counts and set digest) equals the option-off resumed night's (E14's), so the weights change the draws
+    and nothing at the open."""
+    b = dbench()
+    A = _open7(b)
+    order = _v8_order(equal_level_weights="sep", equal_weights_level0_out=True)
+    eng = dict(E_ENGINE, max_dispatches=120, rng_seed=8)
+    R0 = b.run("v8_resumed", resume=[str(A["out"])], order=order, engine=eng, port_base=44000)
+    R1 = b.run("v8_resumed_child", resume=[str(A["out"])], order=order, engine=eng, port_base=45000, resume_child=True)
+    Roff = b.run("cut7_resumed", resume=[str(A["out"])], order=_v8_order(), engine=eng, port_base=50000)
+    for r in (R0, R1, Roff):
+        _clean(r, 120)
+    _same_decisions(R0, R1)
+    check(_no_utc(R0["cells"]) == _no_utc(R1["cells"]) and _no_utc(R0["deep"]) == _no_utc(R1["deep"]), "the same cells and deep reaches, field by field")
+    o0, o1, of = R0["summary"]["order"], R1["summary"]["order"], Roff["summary"]["order"]
+    check({k: v for k, v in o1["resume"].items() if k != "child"} == o0["resume"] and o1["resume"]["child"]["derivation"]["exit_code"] == 0
+          and o1["resume"]["child"]["sequence_dropped"] is True, f"the same resume record but the child's: {o0['resume'].get('open')} vs {o1['resume'].get('open')}")
+    check(o0["resume"]["open"] == of["resume"]["open"] and o0["resume"]["plan"] == of["resume"]["plan"] and o0["keep_rule"] == of["keep_rule"],
+          f"the open's state equals the option-off night's: {o0['resume']['open']} vs {of['resume']['open']}")
+    inherited = [c for c in R0["cells"] if (c.get("origin") or {}).get("kind") == "resume"]
+    check(_no_utc(inherited) == _no_utc([c for c in Roff["cells"] if (c.get("origin") or {}).get("kind") == "resume"]) and len(inherited) > 100,
+          f"the same inherited cell rows ({len(inherited)})")
+    v8 = _v8_rows(R0, "sep", True, fresh=False)
+    check(all("equal_keys" not in (x.get("draw") or {}) for x in _bursts(Roff)), "the option-off night draws by today's weights")
+    return {"inherited": len(inherited), "set_digest": o0["resume"]["open"].get("set_digest", "")[:16], "child_wall_s": o1["resume"]["child"]["derivation"]["wall_s"],
+            "draws": v8}
+
+
 def e2e_u11_isolation() -> Dict[str, Any]:
     """U11: run 3 refuses a D folder; D refuses a D folder as its frontier, another tool's plan in its folder, and any inheritance flag;
     D writes only under its own folder through the guard."""
@@ -3124,13 +3371,13 @@ UNIT = {f.__name__: f for f in (unit_u1_pace_line, unit_u2_rejected_readout, uni
                                 unit_hitter_rule, unit_hitter_tracker, unit_hitter_break_record, unit_hitter_plan, unit_group_fewest_draw, unit_group_weights,
                                 unit_fall_cut_params, unit_fall_cut_rule, unit_fall_cut_selector, unit_fall_cut_plan,
                                 unit_v7_params, unit_record_bound_rule, unit_record_bound_selector, unit_one_live_rule, unit_direction_key, unit_v7_plan,
-                                unit_resume_child_cli)}
+                                unit_resume_child_cli, unit_equal_weights_params, unit_equal_weights_draw)}
 
 E2E = {f.__name__: f for f in (e2e_e1_same_seed, e2e_e2_root, e2e_e3_pace_budget, e2e_e4_milestone, e2e_e5_caps_stops, e2e_e6_exports,
                                e2e_e7_resume, e2e_e8_long_bursts, e2e_e9_scoreboard, e2e_e10_extent, e2e_u11_isolation, e2e_u13_no_human_input,
                                e2e_tm2_code_digest, e2e_e11_open_line, e2e_e12_hitter_record, e2e_e13_fall_cut, e2e_e14_fall_cut_resume,
                                e2e_e15_fall_cut_hitter, e2e_e16_clear_below_cut, e2e_e17_record_bound, e2e_e18_one_live, e2e_e19_direction_key,
-                               e2e_e20_v7_hitter, e2e_e21_resume_child)}
+                               e2e_e20_v7_hitter, e2e_e21_resume_child, e2e_e22_equal_sep, e2e_e23_equal_grp, e2e_e24_equal_resume_child)}
 REAL = {f.__name__: f for f in (real_frontier_best,)}
 
 if __name__ == "__main__":
